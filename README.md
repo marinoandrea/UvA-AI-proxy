@@ -17,7 +17,7 @@ An OpenAI-compatible API proxy for [aichat.uva.nl](https://aichat.uva.nl) — th
 
 ## Requirements
 
-- Python 3.10+
+- [`uv`](https://docs.astral.sh/uv/) (it will provision Python 3.12 automatically)
 - An UvA account (see [Getting a Session Token](#getting-a-session-token))
 
 ## Installation
@@ -26,16 +26,13 @@ An OpenAI-compatible API proxy for [aichat.uva.nl](https://aichat.uva.nl) — th
 git clone https://github.com/immischein/UvA-AI-proxy.git
 cd UvA-AI-proxy/
 
-python3 -m venv .venv
-source .venv/bin/activate      # Windows: .venv\Scripts\activate
-
-pip install -r requirements.txt
-playwright install chromium
+uv sync                          # creates .venv, installs all dependencies
+uv run playwright install chromium
 ```
 ## Quickstart
-Start the session token extractor (opens browser window) and start the server.
+One command — extracts a session token if needed (opens a browser the first time), then starts the server.
 ```bash
-bash ./start.sh
+uv run main.py
 ```
 
 ## Getting a Session Token
@@ -44,25 +41,25 @@ Use the included `extract.py` script to obtain your `__Secure-next-auth.session-
 
 ```bash
 # Opens a visible browser — log in manually, token is printed automatically
-python extract.py
+uv run python extract.py
 
 # Headless mode (only works if SSO auto-login succeeds)
-python extract.py --headless
+uv run python extract.py --headless
 
 # Save the token to a file
-python extract.py --output .session_token
+uv run python extract.py --output .session_token
 ```
 
 ## Running the Server
 
 ```bash
-SESSION_TOKEN=<your-token> python uva_server.py
+SESSION_TOKEN=<your-token> uv run python uva_server.py
 ```
 
 Or if you saved the token to `.session_token`:
 
 ```bash
-SESSION_TOKEN=$(cat .session_token) python uva_server.py
+SESSION_TOKEN=$(cat .session_token) uv run python uva_server.py
 ```
 
 The server starts on `http://0.0.0.0:8000` by default.

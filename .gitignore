@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual envs
+.venv/
+venv/
+
+# Local secrets / state
+.session_token
+usage_stats.json
+uploads/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
