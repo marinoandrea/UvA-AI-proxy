@@ -181,10 +181,23 @@ class ChatCompletionRequest(BaseModel):
     model: Optional[str] = None
     messages: List[Message]
     stream: Optional[bool] = False
-    temperature: Optional[float] = None   # accepted but ignored — UvA doesn't expose it
-    max_tokens: Optional[int] = None      # accepted but ignored
+    stream_options: Optional[Dict[str, Any]] = None
+
+    # Inference parameters. Of these, only `max_tokens` is forwarded to UvA
+    # (as `maxTokens`) and actually honored. The rest are accepted for OpenAI
+    # spec compatibility but silently dropped — UvA's /api/v1/chat upstream
+    # does not propagate them to the underlying model. See README for the
+    # current compatibility matrix.
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    max_tokens: Optional[int] = None
+    presence_penalty: Optional[float] = None
+    frequency_penalty: Optional[float] = None
+    seed: Optional[int] = None
+    stop: Optional[Union[str, List[str]]] = None
+    response_format: Optional[Dict[str, Any]] = None
+
     thread_id: Optional[str] = None       # reuse a thread from a prior /upload call
-    # Any extra OpenAI fields are silently ignored via model_config below.
 
     model_config = {"extra": "allow"}
 
@@ -382,12 +395,15 @@ def _build_system_prompt(messages: List[Message]) -> tuple[Optional[str], str]:
 
 
 def _uva_payload(thread_id: str, text: str, *, is_new_chat: bool,
-                 system_prompt: Optional[str], model: Optional[str]) -> dict[str, Any]:
+                 system_prompt: Optional[str], model: Optional[str],
+                 max_tokens: Optional[int] = None) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     if system_prompt:
         overrides["systemPrompt"] = system_prompt
     if model:
         overrides["model"] = model
+    if max_tokens is not None:
+        overrides["maxTokens"] = max_tokens
 
     return {
         "id": thread_id,
@@ -411,10 +427,12 @@ def _uva_payload(thread_id: str, text: str, *, is_new_chat: bool,
 
 
 def send_message(thread_id: str, text: str, system_prompt: Optional[str],
-                 model: Optional[str], *, is_new_chat: bool = True) -> requests.Response:
+                 model: Optional[str], *, is_new_chat: bool = True,
+                 max_tokens: Optional[int] = None) -> requests.Response:
     """POST to UvA and return the full response."""
     payload = _uva_payload(thread_id, text, is_new_chat=is_new_chat,
-                           system_prompt=system_prompt, model=model)
+                           system_prompt=system_prompt, model=model,
+                           max_tokens=max_tokens)
     resp = requests.post(
         f"{BASE_URL}/api/v1/chat",
         headers=_uva_headers(),
@@ -513,11 +531,16 @@ def _openai_chunk(completion_id: str, model: str, delta_content: str,
 
 
 def _generate_stream(deltas: List[str], completion_id: str,
-                     model: str) -> Generator[str, None, None]:
+                     model: str, *,
+                     usage: Optional[Dict[str, int]] = None) -> Generator[str, None, None]:
     """
     Emit OpenAI SSE chunks from a list of text-delta strings.
     The full UvA response is already collected (uva_chat.py style),
     so we replay the deltas as individual chunks.
+
+    If `usage` is provided, a final chunk with empty `choices` and a `usage`
+    object is emitted before `[DONE]` — the OpenAI `stream_options.include_usage`
+    contract.
     """
     # First chunk: role announcement (OpenAI convention)
     first: dict[str, Any] = {
@@ -534,6 +557,18 @@ def _generate_stream(deltas: List[str], completion_id: str,
             yield _openai_chunk(completion_id, model, delta)
 
     yield _openai_chunk(completion_id, model, "", finish_reason="stop")
+
+    if usage is not None:
+        usage_chunk = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [],
+            "usage": usage,
+        }
+        yield f"data: {json.dumps(usage_chunk)}\n\n"
+
     yield "data: [DONE]\n\n"
 
 
@@ -588,8 +623,13 @@ async def chat_completions(req: ChatCompletionRequest, http_req: Request):
         completion_id = f"chatcmpl-{uuid.uuid4().hex}"
         model = _resolve_model(req.model)
         if req.stream:
+            usage = None
+            if req.stream_options and req.stream_options.get("include_usage"):
+                completion_tokens = len(title.split())
+                usage = {"prompt_tokens": 0, "completion_tokens": completion_tokens,
+                         "total_tokens": completion_tokens}
             return StreamingResponse(
-                _generate_stream([title], completion_id, model),
+                _generate_stream([title], completion_id, model, usage=usage),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
@@ -614,19 +654,26 @@ async def chat_completions(req: ChatCompletionRequest, http_req: Request):
     _upload_attachments(req.messages, thread_id)
 
     uva_resp = send_message(thread_id, last_user_text, system_prompt, model,
-                            is_new_chat=is_new_chat)
+                            is_new_chat=is_new_chat, max_tokens=req.max_tokens)
     deltas, actual_model = extract_text_from_sse(uva_resp, req.messages)
     model = actual_model or model  # use what UvA actually ran
 
     # ── Streaming ──────────────────────────────────────────────────────────────
     if req.stream:
-        _record_usage(
-            model,
-            _tokens_from_words(sum(len(m.text.split()) for m in req.messages)),
-            _tokens_from_words(len("".join(deltas).split())),
-        )
+        prompt_tokens = _tokens_from_words(sum(len(m.text.split()) for m in req.messages))
+        completion_tokens = _tokens_from_words(len("".join(deltas).split()))
+        _record_usage(model, prompt_tokens, completion_tokens)
+
+        usage = None
+        if req.stream_options and req.stream_options.get("include_usage"):
+            usage = {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            }
+
         return StreamingResponse(
-            _generate_stream(deltas, completion_id, model),
+            _generate_stream(deltas, completion_id, model, usage=usage),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

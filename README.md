@@ -138,9 +138,38 @@ python file_client.py download report.pdf
 
 When the model generates a file (e.g. you ask it to *"write a helloworld.py"*), the proxy intercepts the `create_artifact` event and saves the file directly to your current working directory. No manual copy-paste needed.
 
+## OpenAI parameter compatibility
+
+The proxy accepts the full OpenAI Chat Completions request shape, but UvA's
+upstream `/api/v1/chat` only forwards a small subset of fields to the model.
+This is what we observed empirically (see `scripts/probe_uva_overrides.py`):
+
+| Field | Status | Notes |
+|---|---|---|
+| `model` | ✅ honored | mapped to UvA's model id |
+| `messages` | ✅ honored | system + history are folded into a single system prompt |
+| `stream` | ✅ honored | SSE replay of UvA's stream |
+| `stream_options.include_usage` | ✅ honored | proxy-side; emits a final usage chunk before `[DONE]` |
+| `max_tokens` | ✅ honored | forwarded to UvA as `maxTokens`. Azure-backed models (GPT-*) reject values <16 |
+| `temperature` | ⚠️ accepted, appears ignored | UvA returns the same template across `temp=0.0` and `temp=1.8`; not bulletproof |
+| `top_p` | ⚠️ accepted, appears ignored | same caveat |
+| `seed` | ⚠️ accepted, appears ignored | OpenAI seed is best-effort upstream; we couldn't confirm forwarding either way |
+| `stop` / `stop_sequences` | ❌ accepted, dropped | tested stop strings appeared in output |
+| `presence_penalty`, `frequency_penalty` | ⚠️ accepted, no observable effect | |
+| `response_format` (json mode / json_schema) | ❌ accepted, dropped | model returns markdown-fenced JSON |
+| `tools`, `tool_choice`, `function_call` | ❌ accepted, dropped | UvA has no native tool-call support |
+| `logprobs`, `top_logprobs`, `n`, `user`, `metadata` | ❌ accepted, dropped | |
+
+In short: only `model`, `max_tokens`, `messages`, and `stream*` are reliable.
+Other params don't error — clients can keep sending them — but they have no
+effect. To re-verify on your own UvA tenant, run:
+
+```bash
+uv run python scripts/probe_uva_overrides.py
+```
+
 ## Notes
 
-- `temperature` and `max_tokens` are accepted but ignored — setting the temperature is technically possible, but not implemented.
 - Conversation thread state is kept in memory — restarting the server starts fresh threads.
 - Multi-turn history is injected into the system prompt since UvA's API only accepts single user turns.
 
