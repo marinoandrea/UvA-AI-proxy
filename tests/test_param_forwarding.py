@@ -93,6 +93,34 @@ def test_request_tolerates_unknown_fields():
     assert req.model == "gpt-4o"
 
 
+# ── extract_text_from_sse: tolerates truncated bodies ────────────────────────
+
+
+def test_extract_text_from_sse_handles_complete_body():
+    body = (
+        'data: {"type":"start","messageId":"x"}\n\n'
+        'data: {"type":"text-delta","delta":"hello "}\n\n'
+        'data: {"type":"text-delta","delta":"world"}\n\n'
+        'data: {"type":"finish","messageMetadata":{"model":"gpt-4o"}}\n\n'
+    )
+    deltas, model = uva_server.extract_text_from_sse(body)
+    assert deltas == ["hello ", "world"]
+    assert model == "gpt-4o"
+
+
+def test_extract_text_from_sse_handles_truncated_body():
+    """Simulates UvA closing the chunked stream mid-event (the bug we're guarding
+    against in send_message). What was already received must still parse."""
+    body = (
+        'data: {"type":"text-delta","delta":"partial "}\n\n'
+        'data: {"type":"text-delta","delta":"output"}\n\n'
+        'data: {"type":"text-del'  # truncated — incomplete JSON, no trailing \n\n
+    )
+    deltas, model = uva_server.extract_text_from_sse(body)
+    assert deltas == ["partial ", "output"]
+    assert model is None  # no finish event arrived
+
+
 # ── _generate_stream usage emission ───────────────────────────────────────────
 
 

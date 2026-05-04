@@ -428,8 +428,16 @@ def _uva_payload(thread_id: str, text: str, *, is_new_chat: bool,
 
 def send_message(thread_id: str, text: str, system_prompt: Optional[str],
                  model: Optional[str], *, is_new_chat: bool = True,
-                 max_tokens: Optional[int] = None) -> requests.Response:
-    """POST to UvA and return the full response."""
+                 max_tokens: Optional[int] = None) -> str:
+    """POST to UvA and return the SSE body as a decoded string.
+
+    UvA occasionally closes the chunked transfer without a terminating
+    zero-length chunk, which makes urllib3 raise ProtocolError mid-body.
+    We stream incrementally and treat a premature end as "use whatever
+    we got" — the SSE deltas already received are still well-formed.
+    """
+    from urllib3.exceptions import ProtocolError
+
     payload = _uva_payload(thread_id, text, is_new_chat=is_new_chat,
                            system_prompt=system_prompt, model=model,
                            max_tokens=max_tokens)
@@ -437,14 +445,31 @@ def send_message(thread_id: str, text: str, system_prompt: Optional[str],
         f"{BASE_URL}/api/v1/chat",
         headers=_uva_headers(),
         json=payload,
+        stream=True,
     )
-    if not resp.ok:
-        raise HTTPException(status_code=502,
-                            detail=f"UvA API error {resp.status_code}: {resp.text[:300]}")
-    return resp
+    try:
+        if not resp.ok:
+            try:
+                err_body = resp.text[:300]
+            except Exception:
+                err_body = "(unreadable)"
+            raise HTTPException(status_code=502,
+                                detail=f"UvA API error {resp.status_code}: {err_body}")
+
+        chunks: list[bytes] = []
+        try:
+            for chunk in resp.iter_content(chunk_size=8192):
+                if chunk:
+                    chunks.append(chunk)
+        except (requests.exceptions.ChunkedEncodingError, ProtocolError) as exc:
+            print(f"[uva] warning: stream ended prematurely after "
+                  f"{sum(len(c) for c in chunks)} bytes: {exc}")
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    finally:
+        resp.close()
 
 
-def extract_text_from_sse(response: requests.Response,
+def extract_text_from_sse(body: str,
                           messages: Optional[List[Message]] = None) -> tuple[List[str], Optional[str]]:
     """
     Parse UvA's SSE body.
@@ -454,7 +479,7 @@ def extract_text_from_sse(response: requests.Response,
     deltas: List[str] = []
     actual_model: Optional[str] = None
 
-    for line in response.text.split("\n"):
+    for line in body.split("\n"):
         if not line.startswith("data: "):
             continue
         try:
@@ -653,9 +678,9 @@ async def chat_completions(req: ChatCompletionRequest, http_req: Request):
     # Auto-upload any file/image blocks attached to the last user message
     _upload_attachments(req.messages, thread_id)
 
-    uva_resp = send_message(thread_id, last_user_text, system_prompt, model,
+    uva_body = send_message(thread_id, last_user_text, system_prompt, model,
                             is_new_chat=is_new_chat, max_tokens=req.max_tokens)
-    deltas, actual_model = extract_text_from_sse(uva_resp, req.messages)
+    deltas, actual_model = extract_text_from_sse(uva_body, req.messages)
     model = actual_model or model  # use what UvA actually ran
 
     # ── Streaming ──────────────────────────────────────────────────────────────
