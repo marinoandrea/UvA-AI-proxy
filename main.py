@@ -33,7 +33,10 @@ def _resolve_token() -> str:
 
 def main() -> None:
     print("=== Step 1: handling session token ===")
-    token = _resolve_token().strip()
+    try:
+        token = _resolve_token().strip()
+    except KeyboardInterrupt:
+        sys.exit("\nAborted before server start.")
     if not token:
         sys.exit("ERROR: token is empty — aborting.")
 
@@ -45,7 +48,20 @@ def main() -> None:
 
     import uva_server
 
-    uvicorn.run(uva_server.app, host=uva_server.HOST, port=uva_server.PORT)
+    try:
+        # `lifespan="off"` skips the ASGI startup/shutdown protocol — we don't
+        # use it (no @app.on_event handlers) and leaving it on causes a
+        # spurious `ERROR: Traceback ... CancelledError` block on Ctrl+C from
+        # uvicorn's lifespan task being cancelled mid-await on Python 3.12.
+        uvicorn.run(
+            uva_server.app,
+            host=uva_server.HOST,
+            port=uva_server.PORT,
+            lifespan="off",
+        )
+    except KeyboardInterrupt:
+        pass
+    print("Server stopped.")
 
 
 if __name__ == "__main__":
